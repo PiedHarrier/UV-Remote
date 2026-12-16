@@ -3,4 +3,4 @@ dependencyResolutionManagement {
     repositories { google(); mavenCentral(); maven("https://jitpack.io") }
 }
 rootProject.name = "UV-Remote"
-include(":app")
+include(":apps")
