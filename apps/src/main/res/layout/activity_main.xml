@@ -12,6 +12,8 @@
                 android:layout_height="wrap_content" android:contentDescription="LCDカラー" />
             <Button android:id="@+id/connect" android:layout_width="wrap_content"
                 android:layout_height="wrap_content" android:text="接続" />
+            <Button android:id="@+id/logs" android:layout_width="wrap_content"
+                android:layout_height="wrap_content" android:text="ログ" />
             <TextView android:id="@+id/status" android:layout_width="0dp" android:layout_weight="1"
                 android:layout_height="wrap_content" android:text="未接続"
                 android:textColor="#FFFFFF" android:paddingStart="8dp" />

@@ -19,4 +19,7 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
 }
-dependencies { implementation("com.github.mik3y:usb-serial-for-android:3.8.1") }
+dependencies {
+    implementation("com.github.mik3y:usb-serial-for-android:3.8.1")
+    implementation("androidx.car.app:app:1.7.0")
+}

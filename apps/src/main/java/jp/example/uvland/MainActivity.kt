@@ -1,6 +1,7 @@
 package jp.example.uvland
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.PendingIntent
 import android.content.Intent
 import android.hardware.usb.UsbManager
@@ -17,13 +18,19 @@ import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import com.hoho.android.usbserial.util.SerialInputOutputManager
 import jp.example.uvland.databinding.ActivityMainBinding
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private lateinit var ui: ActivityMainBinding
+    private lateinit var rxLog: RxLog
     private val main = Handler(Looper.getMainLooper())
     private val writer = Executors.newSingleThreadExecutor()
     private var port: UsbSerialPort? = null
+    private var io: SerialInputOutputManager? = null
 
     private data class LcdPalette(val name: String, val pixel: Int, val background: Int)
     private val lcdPalettes = listOf(
@@ -33,11 +40,25 @@ class MainActivity : Activity() {
         LcdPalette("ホワイト", Color.rgb(20, 20, 20), Color.rgb(235, 238, 235)),
         LcdPalette("レッド", Color.rgb(38, 5, 5), Color.rgb(235, 125, 115))
     )
-    private var io: SerialInputOutputManager? = null
+
+    // キープアライブ制御
+    private var restart = true
+    @Volatile private var sawFrame = false
+    private var useFeatures = true
+    private var connectedAt = 0L
 
     private val keepAlive = object : Runnable {
         override fun run() {
-            send(Protocol.KEEPALIVE)
+            if (useFeatures && !sawFrame && System.currentTimeMillis() - connectedAt > 4000) {
+                useFeatures = false // RFログ非対応ファーム用に通常のキープアライブへ
+            }
+            if (useFeatures) {
+                val f = Protocol.F_LOG or Protocol.F_HISTORY or (if (restart) Protocol.F_RESTART else 0)
+                send(Protocol.keepAlive(f))
+                restart = false
+            } else {
+                send(Protocol.KEEPALIVE)
+            }
             main.postDelayed(this, 300)
         }
     }
@@ -57,7 +78,10 @@ class MainActivity : Activity() {
         ui = ActivityMainBinding.inflate(layoutInflater)
         setContentView(ui.root)
         setupLcdColor()
+        RadioState.sendKey = { code, long -> send(Protocol.key(code, long)) }
+        rxLog = RxLog(File(filesDir, "rxlog.dat"))
         ui.connect.setOnClickListener { if (port == null) connect() else disconnect("切断しました") }
+        ui.logs.setOnClickListener { showLogs() }
         for (row in rows) {
             val line = LinearLayout(this)
             for ((label, code) in row) {
@@ -75,7 +99,6 @@ class MainActivity : Activity() {
             ui.keypad.addView(line, LinearLayout.LayoutParams(-1, 0, 1f))
         }
     }
-
 
     private fun setupLcdColor() {
         val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item,
@@ -99,6 +122,7 @@ class MainActivity : Activity() {
     private fun applyLcdPalette(index: Int) {
         val palette = lcdPalettes[index.coerceIn(lcdPalettes.indices)]
         ui.lcd.setPalette(palette.pixel, palette.background)
+        RadioState.updatePalette(palette.pixel, palette.background)
     }
 
     private fun connect() {
@@ -120,18 +144,67 @@ class MainActivity : Activity() {
             p.setParameters(38400, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
             p.dtr = true
             p.rts = true
-            val parser = Protocol.Parser { f -> main.post { ui.lcd.show(f) } }
+            rxLog.reset()
+            restart = true
+            sawFrame = false
+            useFeatures = true
+            connectedAt = System.currentTimeMillis()
+            val parser = Protocol.Parser(
+                onFrame = { f -> sawFrame = true; main.post { ui.lcd.show(f); RadioState.updateFrame(f) } },
+                onLog = { type, payload ->
+                    sawFrame = true
+                    if (type == 5) rxLog.onLive(payload) else rxLog.onHistory(payload)
+                    main.post { refreshStatus() }
+                }
+            )
             io = SerialInputOutputManager(p, object : SerialInputOutputManager.Listener {
                 override fun onNewData(data: ByteArray) = parser.feed(data)
                 override fun onRunError(e: Exception) {
                     main.post { if (port === p) disconnect("接続が切れました") }
                 }
             }).also { it.start() }
-            ui.status.text = "接続中"
             ui.connect.text = "切断"
+            refreshStatus()
             main.post(keepAlive)
         } catch (e: Exception) {
             disconnect("接続失敗: ${e.message}")
+        }
+    }
+
+    private fun refreshStatus() {
+        if (port == null) return
+        val t = StringBuilder("接続中")
+        if (rxLog.disabled) t.append(" | 本体のRF LOGが無効") else t.append(" | ログ ${rxLog.count()}件")
+        rxLog.live?.let { t.append(" | ● %.5f MHz".format(it.mhz)) }
+        ui.status.text = t
+        RadioState.updateStatus(t.toString())
+    }
+
+    private fun showLogs() {
+        val items = rxLog.newestFirst().map { it.label() }
+        val b = AlertDialog.Builder(this).setTitle("RFログ (${items.size}件)")
+        if (items.isEmpty()) b.setMessage("ログはありません") else b.setItems(items.toTypedArray(), null)
+        b.setPositiveButton("CSV保存") { _, _ -> exportCsv() }
+            .setNeutralButton("消去") { _, _ -> rxLog.clear(); refreshStatus() }
+            .setNegativeButton("閉じる", null).show()
+    }
+
+    private fun exportCsv() {
+        val name = "rxlog_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.JAPAN).format(Date()) + ".csv"
+        val i = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("text/csv").putExtra(Intent.EXTRA_TITLE, name)
+        startActivityForResult(i, 1)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val uri = data?.data ?: return
+        if (requestCode == 1 && resultCode == RESULT_OK) {
+            val ok = runCatching {
+                contentResolver.openOutputStream(uri)?.use { it.write(rxLog.toCsv().toByteArray()) }
+            }.isSuccess
+            ui.status.text = if (ok) "CSVを保存しました" else "CSV保存に失敗しました"
         }
     }
 
@@ -147,11 +220,13 @@ class MainActivity : Activity() {
         runCatching { port?.close() }
         port = null
         ui.status.text = message
+        RadioState.updateStatus(message)
         ui.connect.text = "接続"
     }
 
     override fun onDestroy() {
         disconnect("")
+        RadioState.sendKey = null
         writer.shutdown()
         super.onDestroy()
     }
